@@ -1,18 +1,22 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import { createHmac, timingSafeEqual } from "crypto";
 import { getSupabaseAdmin } from "@/Lib/SupabaseAdmin";
 
 export const runtime = "nodejs";
 
-// Verify Meta webhook signature
+// ==========================================
+// 1. VERIFY META WEBHOOK SIGNATURE
+// ==========================================
+
 function isValidSignature(
   rawBody: string,
   signature: string | null
 ): boolean {
   const appSecret = process.env.META_APP_SECRET;
 
-  if (!appSecret || !signature) return false;
+  if (!appSecret || !signature) {
+    return false;
+  }
 
   const expected =
     "sha256=" +
@@ -21,16 +25,23 @@ function isValidSignature(
       .digest("hex");
 
   try {
-    return timingSafeEqual(
-      Buffer.from(expected),
-      Buffer.from(signature)
-    );
+    const expectedBuffer = Buffer.from(expected);
+    const signatureBuffer = Buffer.from(signature);
+
+    if (expectedBuffer.length !== signatureBuffer.length) {
+      return false;
+    }
+
+    return timingSafeEqual(expectedBuffer, signatureBuffer);
   } catch {
     return false;
   }
 }
 
-// Meta uses GET to verify the webhook URL
+// ==========================================
+// 2. VERIFY WEBHOOK URL WITH META (GET)
+// ==========================================
+
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
 
@@ -55,103 +66,184 @@ export async function GET(request: NextRequest) {
   );
 }
 
-// Meta sends incoming WhatsApp events using POST
+// ==========================================
+// 3. EXTRACT MESSAGE TEXT
+// ==========================================
+
+function getMessageBody(message: any): string | null {
+  if (message.type === "text") {
+    return message.text?.body?.trim() ?? null;
+  }
+
+  if (message.type === "button") {
+    return message.button?.text?.trim() ?? null;
+  }
+
+  if (message.type === "interactive") {
+    return (
+      message.interactive?.button_reply?.title?.trim() ??
+      message.interactive?.list_reply?.title?.trim() ??
+      null
+    );
+  }
+
+  return null;
+}
+
+// ==========================================
+// 4. SAVE INCOMING MESSAGE
+// ==========================================
+
+async function saveIncomingMessage(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  message: any,
+  profileName: string | null,
+  entry: any,
+  change: any
+) {
+  const phone = String(message.from ?? "").replace(/\D/g, "");
+  const messageId = String(message.id ?? "");
+  const messageBody = getMessageBody(message);
+
+  if (!phone || !messageId) {
+    console.warn("WhatsApp message missing phone or message ID.");
+    return;
+  }
+
+  const timestamp = message.timestamp
+    ? new Date(Number(message.timestamp) * 1000).toISOString()
+    : new Date().toISOString();
+
+  // Save inbound message. Duplicate message IDs are ignored.
+  const { error: saveError } = await supabase
+    .from("whatsapp_messages")
+    .upsert(
+      {
+        wa_message_id: messageId,
+        from_phone: phone,
+        profile_name: profileName,
+        message_type: message.type ?? "unknown",
+        message_body: messageBody,
+        wa_timestamp: timestamp,
+        raw_payload: {
+          entry,
+          change,
+          message,
+        },
+        direction: "inbound",
+        processing_status: "received",
+      },
+      {
+        onConflict: "wa_message_id",
+        ignoreDuplicates: true,
+      }
+    );
+
+  if (saveError) {
+    console.error("Incoming message save error:", saveError);
+    throw new Error("Unable to save incoming WhatsApp message.");
+  }
+
+  // Only text-supported messages are added to the AI queue.
+  if (!messageBody) {
+    console.log("Message saved, but no supported text was found:", messageId);
+    return;
+  }
+
+  // Add a pending AI job. Existing jobs are not overwritten.
+  const { error: jobError } = await supabase
+    .from("whatsapp_ai_jobs")
+    .upsert(
+      {
+        wa_message_id: messageId,
+        from_phone: phone,
+        status: "pending",
+        error_message: null,
+      },
+      {
+        onConflict: "wa_message_id",
+        ignoreDuplicates: true,
+      }
+    );
+
+  if (jobError) {
+    console.error("AI queue insert error:", jobError);
+    throw new Error("Unable to add WhatsApp message to AI queue.");
+  }
+
+  console.log("WhatsApp message queued:", messageId);
+}
+
+// ==========================================
+// 5. RECEIVE INCOMING META EVENTS (POST)
+// ==========================================
+
 export async function POST(request: NextRequest) {
+  // Read the original body for signature verification.
+  const rawBody = await request.text();
+  const signature = request.headers.get("x-hub-signature-256");
+
+  if (!isValidSignature(rawBody, signature)) {
+    return NextResponse.json(
+      { error: "Invalid webhook signature" },
+      { status: 401 }
+    );
+  }
+
+  let payload: any;
+
   try {
-    const rawBody = await request.text();
-    const signature = request.headers.get("x-hub-signature-256");
+    payload = JSON.parse(rawBody);
+  } catch {
+    return NextResponse.json(
+      { error: "Invalid JSON payload" },
+      { status: 400 }
+    );
+  }
 
-    if (!isValidSignature(rawBody, signature)) {
-      return NextResponse.json(
-        { error: "Invalid webhook signature" },
-        { status: 401 }
-      );
-    }
+  // Ignore events that are not WhatsApp Business Account events.
+  if (payload.object !== "whatsapp_business_account") {
+    return NextResponse.json({ received: true }, { status: 200 });
+  }
 
-    const payload = JSON.parse(rawBody);
-
-    if (payload.object !== "whatsapp_business_account") {
-      return NextResponse.json({ received: true });
-    }
-
-    // Connect to Supabase using server-side credentials
+  try {
     const supabase = getSupabaseAdmin();
 
     for (const entry of payload.entry ?? []) {
       for (const change of entry.changes ?? []) {
         const value = change.value ?? {};
-
         const contacts = value.contacts ?? [];
         const messages = value.messages ?? [];
 
         for (const message of messages) {
           const contact = contacts.find(
-            (item: { wa_id?: string }) =>
-              item.wa_id === message.from
+            (item: any) => item.wa_id === message.from
           );
 
-          let messageBody: string | null = null;
+          const profileName = contact?.profile?.name ?? null;
 
-          if (message.type === "text") {
-            messageBody = message.text?.body ?? null;
-          } else if (message.type === "button") {
-            messageBody = message.button?.text ?? null;
-          } else if (message.type === "interactive") {
-            messageBody =
-              message.interactive?.button_reply?.title ??
-              message.interactive?.list_reply?.title ??
-              null;
-          }
-
-          const timestamp = message.timestamp
-            ? new Date(
-                Number(message.timestamp) * 1000
-              ).toISOString()
-            : null;
-
-          const { error } = await supabase
-            .from("whatsapp_messages")
-            .upsert(
-              {
-                wa_message_id: message.id,
-                from_phone: message.from,
-                profile_name: contact?.profile?.name ?? null,
-                message_type: message.type ?? "unknown",
-                message_body: messageBody,
-                wa_timestamp: timestamp,
-                raw_payload: {
-                  entry,
-                  change,
-                  message,
-                },
-              },
-              {
-                onConflict: "wa_message_id",
-                ignoreDuplicates: true,
-              }
-            );
-
-          if (error) {
-            console.error("Supabase insert error:", error);
-
-            return NextResponse.json(
-              { error: "Failed to save WhatsApp message" },
-              { status: 500 }
-            );
-          }
+          await saveIncomingMessage(
+            supabase,
+            message,
+            profileName,
+            entry,
+            change
+          );
         }
       }
     }
 
+    // Respond quickly. AI processing will be handled by a separate worker.
     return NextResponse.json(
-      { received: true },
+      { received: true, queued: true },
       { status: 200 }
     );
   } catch (error) {
     console.error("WhatsApp webhook error:", error);
 
+    // A server error allows Meta to retry the event.
     return NextResponse.json(
-      { error: "Internal webhook error" },
+      { error: "Unable to process webhook event" },
       { status: 500 }
     );
   }
